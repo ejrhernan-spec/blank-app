@@ -249,46 +249,6 @@ def find_duplicates(extracted: dict, history_df: pd.DataFrame):
 
   return None
 
-
-def find_duplicates(extracted: dict, history_df: pd.DataFrame):
-  """Return a FLAGGED or NEEDS_REVIEW result if this invoice looks like a repeat, else None."""
-  if history_df.empty:
-    return None
-
-  inv_key = normalize_invoice_number(extracted.get("invoice_number"))
-  vendor = (extracted.get("vendor_name") or "").strip().lower()
-  total = extracted.get("total_amount") or 0.0
-
-  same_vendor = history_df["Vendor"].astype(str).str.strip().str.lower() == vendor
-  same_number = history_df["Invoice_Number"].apply(normalize_invoice_number) == inv_key
-
-  # Definite duplicate: same vendor AND same invoice number.
-  exact = history_df[same_vendor & same_number]
-  if not exact.empty:
-    previous = exact.iloc[0]
-    return {
-        "status": "FLAGGED",
-        "verdict": "DUPLICATE_INVOICE",
-        "details": f"Invoice {extracted.get('invoice_number')} from {extracted.get('vendor_name')} was already processed as {previous['Invoice_Number']} ({previous['Payment_Status']}).",
-        "linked_po": "None",
-        "authorized_amount": 0.0,
-    }
-
-  # Possible duplicate: same vendor AND same amount, different number.
-  same_amount = (history_df["Billed_Total"] - total).abs() <= 0.01
-  near = history_df[same_vendor & same_amount]
-  if not near.empty:
-    previous = near.iloc[0]
-    return {
-        "status": "NEEDS_REVIEW",
-        "verdict": "POSSIBLE_DUPLICATE",
-        "details": f"Same vendor and same amount (${total:,.2f}) as previously processed invoice {previous['Invoice_Number']}. Confirm this is a new bill before paying.",
-        "linked_po": "None",
-        "authorized_amount": 0.0,
-    }
-
-  return None
-
 def validate_extraction(extracted: dict) -> list:
   """Return a list of problems. Empty list = safe to reconcile."""
   issues = []
