@@ -250,14 +250,6 @@ def find_duplicates(extracted: dict, history_df: pd.DataFrame):
   return None
 
 
-def normalize_invoice_number(value) -> str:
-  """Clean an invoice number so INV-0042, inv 42 and INV0042 all compare equal."""
-  text = str(value or "").upper()
-  text = re.sub(r"[^A-Z0-9]", "", text)          # drop dashes, spaces, slashes
-  text = re.sub(r"(?<!\d)0+(?=\d)", "", text)    # drop leading zeros: 0042 -> 42
-  return text
-
-
 def find_duplicates(extracted: dict, history_df: pd.DataFrame):
   """Return a FLAGGED or NEEDS_REVIEW result if this invoice looks like a repeat, else None."""
   if history_df.empty:

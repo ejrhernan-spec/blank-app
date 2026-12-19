@@ -99,13 +99,15 @@ with col2:
         m1, m2, m3 = st.columns(3)
         m1.metric("Vendor", extracted.get("vendor_name", "N/A"))
         m2.metric("Invoice #", extracted.get("invoice_number", "N/A"))
-        m3.metric("Billed Total", f"${extracted.get('total_amount', 0.0):,.2f}")
+        m3.metric("Billed Total", f"${(extracted.get('total_amount') or 0.0):,.2f}")
 
         if extracted.get("line_items"):
           st.dataframe(pd.DataFrame(extracted["line_items"]), hide_index=True)
 
         if audit.get("status") == "APPROVED":
           st.success(f"✅ **{audit.get('verdict')}**: {audit.get('details')}")
+        elif audit.get("status") == "NEEDS_REVIEW":
+          st.warning(f"🟡 **{audit.get('verdict')}**: {audit.get('details')}")
         else:
           st.error(f"🚨 **{audit.get('verdict')}**: {audit.get('details')}")
 
@@ -128,6 +130,8 @@ with col2:
                 st.success("Override recorded in Invoice_History! Reloading...")
                 time.sleep(1.0)
                 st.rerun()
+              else:
+                st.error(resp.json().get("detail", "Override refused."))
 
           with btn_col2:
             if st.button("🤖 Agent: Draft Vendor Dispute", key=f"dispute_{idx}"):
