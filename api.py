@@ -202,6 +202,100 @@ def provision_po_and_grn_to_ledger(
   logger.info(f"Updated/Provisioned {po_num} for {clean_vendor} (${amount:,.2f})")
   return po_num
 
+def normalize_invoice_number(value) -> str:
+  """Clean an invoice number so INV-0042, inv 42 and INV0042 all compare equal."""
+  text = str(value or "").upper()
+  text = re.sub(r"[^A-Z0-9]", "", text)          # drop dashes, spaces, slashes
+  text = re.sub(r"(?<!\d)0+(?=\d)", "", text)    # drop leading zeros: 0042 -> 42
+  return text
+
+
+def find_duplicates(extracted: dict, history_df: pd.DataFrame):
+  """Return a FLAGGED or NEEDS_REVIEW result if this invoice looks like a repeat, else None."""
+  if history_df.empty:
+    return None
+
+  inv_key = normalize_invoice_number(extracted.get("invoice_number"))
+  vendor = (extracted.get("vendor_name") or "").strip().lower()
+  total = extracted.get("total_amount") or 0.0
+
+  same_vendor = history_df["Vendor"].astype(str).str.strip().str.lower() == vendor
+  same_number = history_df["Invoice_Number"].apply(normalize_invoice_number) == inv_key
+
+  # Definite duplicate: same vendor AND same invoice number.
+  exact = history_df[same_vendor & same_number]
+  if not exact.empty:
+    previous = exact.iloc[0]
+    return {
+        "status": "FLAGGED",
+        "verdict": "DUPLICATE_INVOICE",
+        "details": f"Invoice {extracted.get('invoice_number')} from {extracted.get('vendor_name')} was already processed as {previous['Invoice_Number']} ({previous['Payment_Status']}).",
+        "linked_po": "None",
+        "authorized_amount": 0.0,
+    }
+
+  # Possible duplicate: same vendor AND same amount, different number.
+  same_amount = (history_df["Billed_Total"] - total).abs() <= 0.01
+  near = history_df[same_vendor & same_amount]
+  if not near.empty:
+    previous = near.iloc[0]
+    return {
+        "status": "NEEDS_REVIEW",
+        "verdict": "POSSIBLE_DUPLICATE",
+        "details": f"Same vendor and same amount (${total:,.2f}) as previously processed invoice {previous['Invoice_Number']}. Confirm this is a new bill before paying.",
+        "linked_po": "None",
+        "authorized_amount": 0.0,
+    }
+
+  return None
+
+
+def normalize_invoice_number(value) -> str:
+  """Clean an invoice number so INV-0042, inv 42 and INV0042 all compare equal."""
+  text = str(value or "").upper()
+  text = re.sub(r"[^A-Z0-9]", "", text)          # drop dashes, spaces, slashes
+  text = re.sub(r"(?<!\d)0+(?=\d)", "", text)    # drop leading zeros: 0042 -> 42
+  return text
+
+
+def find_duplicates(extracted: dict, history_df: pd.DataFrame):
+  """Return a FLAGGED or NEEDS_REVIEW result if this invoice looks like a repeat, else None."""
+  if history_df.empty:
+    return None
+
+  inv_key = normalize_invoice_number(extracted.get("invoice_number"))
+  vendor = (extracted.get("vendor_name") or "").strip().lower()
+  total = extracted.get("total_amount") or 0.0
+
+  same_vendor = history_df["Vendor"].astype(str).str.strip().str.lower() == vendor
+  same_number = history_df["Invoice_Number"].apply(normalize_invoice_number) == inv_key
+
+  # Definite duplicate: same vendor AND same invoice number.
+  exact = history_df[same_vendor & same_number]
+  if not exact.empty:
+    previous = exact.iloc[0]
+    return {
+        "status": "FLAGGED",
+        "verdict": "DUPLICATE_INVOICE",
+        "details": f"Invoice {extracted.get('invoice_number')} from {extracted.get('vendor_name')} was already processed as {previous['Invoice_Number']} ({previous['Payment_Status']}).",
+        "linked_po": "None",
+        "authorized_amount": 0.0,
+    }
+
+  # Possible duplicate: same vendor AND same amount, different number.
+  same_amount = (history_df["Billed_Total"] - total).abs() <= 0.01
+  near = history_df[same_vendor & same_amount]
+  if not near.empty:
+    previous = near.iloc[0]
+    return {
+        "status": "NEEDS_REVIEW",
+        "verdict": "POSSIBLE_DUPLICATE",
+        "details": f"Same vendor and same amount (${total:,.2f}) as previously processed invoice {previous['Invoice_Number']}. Confirm this is a new bill before paying.",
+        "linked_po": "None",
+        "authorized_amount": 0.0,
+    }
+
+  return None
 
 def validate_extraction(extracted: dict) -> list:
   """Return a list of problems. Empty list = safe to reconcile."""
@@ -261,17 +355,9 @@ def reconcile_3_way(
   vendor_lower = raw_vendor.lower()
   billed_amt = extracted.get("total_amount", 0.0)
 
-  if not history_df.empty and inv_num != "UNKNOWN":
-    dupes = history_df[
-        history_df["Invoice_Number"].astype(str).str.strip().str.lower()
-        == inv_num.strip().lower()
-    ]
-    if not dupes.empty:
-      return {
-          "status": "FLAGGED",
-          "verdict": "DUPLICATE_INVOICE",
-          "details": f"Invoice {inv_num} already processed in past payment batch.",
-      }
+  duplicate_result = find_duplicates(extracted, history_df)
+  if duplicate_result:
+    return duplicate_result
 
   matched_po = (
       pos_df[pos_df["PO_Number"] == po]
@@ -383,6 +469,16 @@ def override_invoice(req: OverrideRequest):
     grns_df = pd.read_excel(xls, "Goods_Received")
     history_df = pd.read_excel(xls, "Invoice_History")
 
+    already_approved = find_duplicates(
+      {"invoice_number": req.invoice_number, "vendor_name": req.vendor_name, "total_amount": req.approved_amount},
+      history_df,
+  )
+  if already_approved and already_approved["verdict"] == "DUPLICATE_INVOICE":
+    raise HTTPException(
+        status_code=409,
+        detail=f"Invoice {req.invoice_number} is already in Invoice History. Override refused.",
+    )
+  
   new_record = pd.DataFrame([{
       "Invoice_Number": req.invoice_number,
       "Vendor": req.vendor_name,
