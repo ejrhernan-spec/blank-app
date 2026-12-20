@@ -420,8 +420,8 @@ def override_invoice(req: OverrideRequest):
     pos_df = pd.read_excel(xls, "Purchase_Orders")
     grns_df = pd.read_excel(xls, "Goods_Received")
     history_df = pd.read_excel(xls, "Invoice_History")
-
-    already_approved = find_duplicates(
+    
+  already_approved = find_duplicates(
       {"invoice_number": req.invoice_number, "vendor_name": req.vendor_name, "total_amount": req.approved_amount},
       history_df,
   )
