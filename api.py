@@ -205,8 +205,8 @@ def provision_po_and_grn_to_ledger(
 def normalize_invoice_number(value) -> str:
   """Clean an invoice number so INV-0042, inv 42 and INV0042 all compare equal."""
   text = str(value or "").upper()
-  text = re.sub(r"[^A-Z0-9]", "", text)          # drop dashes, spaces, slashes
   text = re.sub(r"(?<!\d)0+(?=\d)", "", text)    # drop leading zeros: 0042 -> 42
+  text = re.sub(r"[^A-Z0-9]", "", text)          # drop dashes, spaces, slashes
   return text
 
 
