@@ -72,17 +72,27 @@ header[data-testid="stHeader"] { background: transparent; }
 }
 [data-testid="stFileUploaderDropzone"]:hover { border-color: var(--accent); }
 
-.stTabs [data-baseweb="tab-list"] {
-  gap: 0.3rem; background: var(--panel); border: 1px solid var(--line);
-  border-radius: 999px; padding: 0.3rem; width: fit-content;
+/* Tabs as a pill switch. Matched by ARIA role so it survives Streamlit
+   versions that rename their internal tab classes. */
+.stTabs [role="tablist"] {
+  gap: 0.3rem !important; background: var(--panel) !important; border: 1px solid var(--line) !important;
+  border-radius: 999px !important; padding: 0.3rem !important; width: fit-content !important;
+  box-shadow: none !important; margin-bottom: 1rem;
 }
-.stTabs [data-baseweb="tab"] {
-  border-radius: 999px; padding: 0.45rem 1.1rem; height: auto; background: transparent;
+.stTabs [role="tab"] {
+  border-radius: 999px !important; padding: 0.45rem 1.15rem !important; height: auto !important;
+  min-height: 0 !important; margin: 0 !important; background: transparent !important;
+  border: none !important; box-shadow: none !important;
 }
-.stTabs [data-baseweb="tab"] p { font-weight: 600; color: var(--soft); }
-.stTabs [aria-selected="true"] { background: var(--text); }
-.stTabs [aria-selected="true"] p { color: var(--bg) !important; }
-.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+.stTabs [role="tab"] p { font-weight: 600 !important; color: var(--soft) !important; margin: 0 !important; }
+.stTabs [role="tab"]:hover p { color: var(--text) !important; }
+.stTabs [role="tab"][aria-selected="true"] { background: var(--text) !important; }
+.stTabs [role="tab"][aria-selected="true"] p { color: var(--bg) !important; }
+/* the sliding underline and the full-width rule under the tabs */
+.stTabs [role="tablist"] > div:empty,
+.stTabs [role="tablist"] ~ div:empty,
+.stTabs [data-baseweb="tab-highlight"],
+.stTabs [data-baseweb="tab-border"] { display: none !important; }
 
 .stTextInput input, .stTextArea textarea {
   background: var(--inner) !important; border-radius: 10px !important; color: var(--text) !important;
