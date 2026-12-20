@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import logging
@@ -5,6 +6,7 @@ import os
 import re
 import time
 from difflib import SequenceMatcher
+from datetime import datetime
 from typing import Dict, List, Optional
 import uuid
 from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
@@ -99,54 +101,6 @@ VERIFIED_VENDOR_DIRECTORY = [
     "mckinsey & company",
     "deloitte",
 ]
-
-
-def check_pdf_text_layer(file_bytes: bytes) -> str:
-  try:
-    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-    return "".join(page.extract_text() or "" for page in reader.pages).strip()
-  except Exception as e:
-    logger.error(f"Error inspecting PDF text layer: {e}")
-    return ""
-
-
-def local_heuristic_extraction(raw_text: str, filename: str) -> dict:
-  # Vendor: look for the label "Vendor:" and take whatever follows it.
-  vendor_match = re.search(r"Vendor:\s*(.+)", raw_text)
-  vendor = vendor_match.group(1).strip() if vendor_match else None
-
-  # Total: find every dollar amount like $1,250.00 and take the largest.
-  amounts = re.findall(r"\$\s?([0-9,]+\.\d{2})", raw_text)
-  total_val = None
-  if amounts:
-    total_val = max(float(a.replace(",", "")) for a in amounts)
-
-  # PO number: look for something like PO-1002.
-  po_match = re.search(r"PO[-\s]?\d+", raw_text, re.IGNORECASE)
-  po_num = po_match.group(0).replace(" ", "-").upper() if po_match else None
-
-  # Invoice number: only take what comes AFTER a label like "Invoice Number:".
-  inv_match = re.search(
-      r"Invoice\s*(?:Number|No\.?|#)\s*:?\s*([A-Za-z0-9\-]+)",
-      raw_text,
-      re.IGNORECASE,
-  )
-  inv_num = inv_match.group(1) if inv_match else None
-
-  # Date: look for a date written like 2026-10-22.
-  date_match = re.search(r"\d{4}-\d{2}-\d{2}", raw_text)
-  inv_date = date_match.group(0) if date_match else None
-
-  return {
-      "invoice_number": inv_num,
-      "vendor_name": vendor,
-      "invoice_date": inv_date,
-      "po_number": po_num,
-      "line_items": [],
-      "subtotal": total_val,
-      "tax_amount": 0.0,
-      "total_amount": total_val,
-  }
 
 
 def provision_po_and_grn_to_ledger(
@@ -476,20 +430,191 @@ def reconcile_3_way(
   }
 
 
-def execute_extraction(file_bytes: bytes, mime_type: str, filename: str) -> dict:
-  if api_key:
-    client = genai.Client(api_key=api_key)
-    document_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
-    prompt = (
-        "Extract structured invoice metadata, line items, and totals matching"
-        " schema."
-    )
+# -----------------------------------------------------------------------------
+# Reading invoices
+#
+# Order of attempts, cheapest and most reliable first:
+#   1. Cache: an identical file was already read, so reuse that result.
+#   2. Text reader: a typed PDF is read with rules, no AI needed, as long as
+#      the result is complete and its math adds up.
+#   3. Gemini: for photos, scans and unusual layouts, several current models,
+#      each retried when the service is busy.
+#   4. Whatever the text reader found; validation then sends it to a person.
+# -----------------------------------------------------------------------------
+GEMINI_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+]
+BUSY_SIGNS = ("503", "UNAVAILABLE", "overloaded", "high demand", "429", "RESOURCE_EXHAUSTED")
+CACHE_FILE = "extraction_cache.json"
 
-    for model_name in [
-        "gemini-2.0-flash",
-        "gemini-flash-latest",
-        "gemini-3.8-flash",
-    ]:
+
+def load_cache() -> dict:
+  try:
+    with open(CACHE_FILE) as f:
+      return json.load(f)
+  except (FileNotFoundError, json.JSONDecodeError):
+    return {}
+
+
+def save_to_cache(key: str, extracted: dict) -> None:
+  cache = load_cache()
+  cache[key] = extracted
+  with open(CACHE_FILE, "w") as f:
+    json.dump(cache, f, indent=2)
+
+
+def check_pdf_text_layer(file_bytes: bytes) -> str:
+  try:
+    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+    return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+  except Exception as e:
+    logger.info(f"No readable text layer: {e}")
+    return ""
+
+
+def to_number(token: str):
+  """'$1,200.00' -> 1200.0 ; '12' -> 12.0 ; anything else -> None."""
+  cleaned = token.replace("$", "").replace(",", "")
+  if re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
+    return float(cleaned)
+  return None
+
+
+def find_line_items(lines: list) -> list:
+  """Find rows of 'description, then quantity / unit price / amount'.
+
+  Cells may sit on one line or on separate lines. A row is only accepted if
+  quantity x price really equals the amount, so stray numbers (zip codes,
+  serial numbers, phone numbers) can't be mistaken for charges.
+  """
+  stream = []  # ("text", str) or ("num", value, had_dollar_sign)
+  for line in lines:
+    tokens = line.split()
+    nums = []
+    while tokens and to_number(tokens[-1]) is not None and len(nums) < 3:
+      tok = tokens.pop()
+      nums.insert(0, ("num", to_number(tok), "$" in tok))
+    text = " ".join(tokens).strip()
+    if text:
+      stream.append(("text", text))
+    stream.extend(nums)
+
+  items = []
+  i = 0
+  while i < len(stream):
+    if stream[i][0] == "text" and i + 3 < len(stream) and all(s[0] == "num" for s in stream[i + 1:i + 4]):
+      a, b, c = stream[i + 1], stream[i + 2], stream[i + 3]
+      if abs(a[1] * b[1] - c[1]) <= 0.01 and c[1] > 0:
+        qty_tok, price_tok = (b, a) if (a[2] and not b[2]) else (a, b)
+        items.append({
+            "item_sku": "N/A",
+            "description": stream[i][1],
+            "quantity": qty_tok[1],
+            "unit_price": price_tok[1],
+            "total_line_amount": c[1],
+        })
+        i += 4
+        continue
+    i += 1
+  return items
+
+
+def labelled_amount(flat_text: str, labels: list):
+  for label in labels:
+    m = re.search(rf"\b{label}\b(?:\s*\([^)]*\))?\s*:?\s*\$?\s*([\d,]+\.\d{{2}})", flat_text, re.IGNORECASE)
+    if m:
+      return float(m.group(1).replace(",", ""))
+  return None
+
+
+def parse_date(raw: str):
+  raw = raw.replace(".", "").replace(",", "").strip()
+  for fmt in ("%Y-%m-%d", "%B %d %Y", "%b %d %Y", "%m/%d/%Y", "%d %B %Y"):
+    try:
+      return datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
+    except ValueError:
+      continue
+  return None
+
+
+def known_vendors() -> list:
+  try:
+    with pd.ExcelFile("company_ledger.xlsx") as xls:
+      return pd.read_excel(xls, "Purchase_Orders")["Vendor"].dropna().astype(str).unique().tolist()
+  except Exception:
+    return []
+
+
+def local_heuristic_extraction(raw_text: str, filename: str) -> dict:
+  """Rule-based reader for typed PDFs. Reports only what is printed on the page."""
+  lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+  flat_text = " ".join(lines)
+
+  # Vendor: a labelled line ("Vendor: X", or "From" with the name below),
+  # else a vendor we hold a PO with whose name is printed on the invoice.
+  vendor = None
+  for idx, line in enumerate(lines):
+    m = re.match(r"(?:Vendor|Supplier|Bill From|Remit To)\s*:\s*(.+)", line, re.IGNORECASE)
+    if m:
+      vendor = m.group(1).strip()
+      break
+    if line.rstrip(":").lower() in ("vendor", "supplier", "from", "bill from") and idx + 1 < len(lines):
+      vendor = lines[idx + 1]
+      break
+  if not vendor:
+    lowered = flat_text.lower()
+    hits = [(lowered.find(v.lower()), v) for v in known_vendors() if v.lower() in lowered]
+    if hits:
+      vendor = min(hits)[1]  # the one printed first, i.e. the letterhead
+
+  inv_match = re.search(r"Invoice\s*(?:Number|No\.?|#)\s*:?\s*([A-Za-z0-9][A-Za-z0-9\-]*)", flat_text, re.IGNORECASE)
+  po_match = re.search(r"\bPO[-\s]?\d+", flat_text, re.IGNORECASE)
+
+  inv_date = None
+  for m in re.finditer(
+      r"(Due\s+)?Date\s*:?\s*([A-Za-z]{3,9}\.? \d{1,2},? \d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})",
+      flat_text,
+      re.IGNORECASE,
+  ):
+    if not m.group(1):
+      inv_date = parse_date(m.group(2))
+      break
+
+  total = labelled_amount(flat_text, ["Balance Due", "Amount Due", "Total Due", "Grand Total", "Total"])
+  subtotal = labelled_amount(flat_text, ["Sub-?total"])
+  tax = labelled_amount(flat_text, ["Sales Tax", "Tax", "VAT"]) or 0.0
+  if subtotal is None and total is not None:
+    subtotal = round(total - tax, 2)
+
+  return {
+      "invoice_number": inv_match.group(1) if inv_match else None,
+      "vendor_name": vendor,
+      "invoice_date": inv_date,
+      "po_number": po_match.group(0).replace(" ", "-").upper() if po_match else None,
+      "line_items": find_line_items(lines),
+      "subtotal": subtotal,
+      "tax_amount": tax,
+      "total_amount": total,
+  }
+
+
+def read_with_gemini(file_bytes: bytes, mime_type: str):
+  """Try each model; wait and retry when the service says it's busy."""
+  if not api_key:
+    logger.info("No GEMINI_API_KEY set; skipping AI reader.")
+    return None, None
+  client = genai.Client(api_key=api_key)
+  document_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
+  prompt = (
+      "Extract this vendor invoice. vendor_name is the company that issued and is"
+      " billing on the invoice, not the customer. Dates as YYYY-MM-DD. Amounts as"
+      " plain numbers. Leave a field empty rather than guessing."
+  )
+  for model_name in GEMINI_MODELS:
+    for attempt in range(3):
       try:
         response = client.models.generate_content(
             model=model_name,
@@ -500,13 +625,47 @@ def execute_extraction(file_bytes: bytes, mime_type: str, filename: str) -> dict
             ),
         )
         if response and response.text:
-          return json.loads(response.text)
+          return json.loads(response.text), model_name
+        break
       except Exception as e:
-        logger.warning(f"Gemini model {model_name} failed: {e}")
-        continue
+        message = str(e)
+        if any(sign.lower() in message.lower() for sign in BUSY_SIGNS) and attempt < 2:
+          wait = 2 * (attempt + 1)
+          logger.warning(f"{model_name} busy, retrying in {wait}s ({message[:80]})")
+          time.sleep(wait)
+          continue
+        logger.warning(f"{model_name} failed: {message[:160]}")
+        break
+  return None, None
 
-  text_layer = check_pdf_text_layer(file_bytes)
-  return local_heuristic_extraction(text_layer, filename)
+
+def execute_extraction(file_bytes: bytes, mime_type: str, filename: str) -> dict:
+  key = hashlib.sha256(file_bytes).hexdigest()
+  cache = load_cache()
+  if key in cache:
+    cached = dict(cache[key])
+    cached["extraction_source"] = f"{cached.get('extraction_source', 'earlier read')} (cached)"
+    return cached
+
+  text_result = None
+  if mime_type == "application/pdf":
+    text_layer = check_pdf_text_layer(file_bytes)
+    if text_layer:
+      text_result = local_heuristic_extraction(text_layer, filename)
+      if text_result["line_items"] and not validate_extraction(text_result):
+        text_result["extraction_source"] = "Text reader"
+        save_to_cache(key, text_result)
+        return text_result
+
+  ai_result, model_name = read_with_gemini(file_bytes, mime_type)
+  if ai_result:
+    ai_result["extraction_source"] = f"Gemini ({model_name})"
+    save_to_cache(key, ai_result)
+    return ai_result
+
+  fallback = text_result or local_heuristic_extraction("", filename)
+  fallback["extraction_source"] = "Text reader (incomplete; AI unavailable)"
+  return fallback
 
 
 # -----------------------------------------------------------------------------
@@ -516,7 +675,7 @@ def execute_extraction(file_bytes: bytes, mime_type: str, filename: str) -> dict
 def health_check():
   return {
       "status": "online",
-      "engine": "gemini-3.8-flash (with local fallback)",
+      "engine": "text reader + Gemini fallback",
       "agent": "active",
   }
 

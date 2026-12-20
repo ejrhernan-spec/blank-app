@@ -340,6 +340,7 @@ def invoice_card(filename: str, extracted: dict, audit: dict) -> str:
       ("Date", esc(extracted.get("invoice_date") or "—"), ""),
       ("Purchase order", esc(po), ""),
       ("Billed", money(extracted.get("total_amount")), ""),
+      ("Read by", esc(extracted.get("extraction_source") or "—"), ""),
   ]
   if "line_results" in audit:
     meta.append(("Approved to pay", money(audit.get("authorized_amount")), "ok"))
