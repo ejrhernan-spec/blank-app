@@ -395,7 +395,8 @@ def execute_extraction(file_bytes: bytes, mime_type: str, filename: str) -> dict
         )
         if response and response.text:
           return json.loads(response.text)
-      except Exception:
+      except Exception as e:
+        logger.warning(f"Gemini model {model_name} failed: {e}")
         continue
 
   text_layer = check_pdf_text_layer(file_bytes)
@@ -487,12 +488,34 @@ def generate_dispute_email(req: DisputeRequest):
   return {"subject": subject, "body": body}
 
 
+def record_approved_invoice(extracted: dict) -> None:
+  """Add an auto-approved invoice to Invoice_History so it can't be paid twice."""
+  with pd.ExcelFile("company_ledger.xlsx") as xls:
+    pos_df = pd.read_excel(xls, "Purchase_Orders")
+    grns_df = pd.read_excel(xls, "Goods_Received")
+    history_df = pd.read_excel(xls, "Invoice_History")
+
+  new_record = pd.DataFrame([{
+      "Invoice_Number": extracted.get("invoice_number"),
+      "Vendor": extracted.get("vendor_name"),
+      "Billed_Total": extracted.get("total_amount"),
+      "Payment_Status": "Approved (Auto-Match)",
+  }])
+  history_df = pd.concat([history_df, new_record], ignore_index=True)
+
+  with pd.ExcelWriter("company_ledger.xlsx") as writer:
+    pos_df.to_excel(writer, sheet_name="Purchase_Orders", index=False)
+    grns_df.to_excel(writer, sheet_name="Goods_Received", index=False)
+    history_df.to_excel(writer, sheet_name="Invoice_History", index=False)
+
 def background_batch_worker(job_id: str, files_data: list):
   results = []
   for filename, file_bytes, mime_type in files_data:
     try:
       extracted = execute_extraction(file_bytes, mime_type, filename)
       audit_result = reconcile_3_way(extracted)
+      if audit_result.get("status") == "APPROVED":
+        record_approved_invoice(extracted)
       results.append({
           "filename": filename,
           "status": "SUCCESS",
