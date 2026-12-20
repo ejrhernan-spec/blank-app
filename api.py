@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from difflib import SequenceMatcher
 from typing import Dict, List, Optional
 import uuid
 from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile
@@ -281,6 +282,27 @@ def validate_extraction(extracted: dict) -> list:
 
   return issues
 
+def match_po_line(inv_line: dict, po_lines: pd.DataFrame, used: set):
+  """Find the PO line an invoice line belongs to: same SKU, or a similar description."""
+  inv_sku = str(inv_line.get("item_sku") or "").strip().upper()
+  inv_desc = str(inv_line.get("description") or "").strip().lower()
+  best_idx, best_score = None, 0.0
+  for idx, row in po_lines.iterrows():
+    if idx in used:
+      continue
+    po_sku = str(row["Item_SKU"]).strip().upper()
+    po_desc = str(row["Description"]).strip().lower()
+    if inv_sku and inv_sku not in ("N/A", "NONE") and inv_sku == po_sku:
+      return idx
+    if po_desc and (po_desc in inv_desc or inv_desc in po_desc):
+      score = 1.0
+    else:
+      score = SequenceMatcher(None, inv_desc, po_desc).ratio()
+    if score > best_score:
+      best_idx, best_score = idx, score
+  return best_idx if best_score >= 0.6 else None
+
+
 def reconcile_3_way(
     extracted: dict,
     variance_tolerance: float = 0.05,
@@ -301,72 +323,156 @@ def reconcile_3_way(
     grns_df = pd.read_excel(xls, "Goods_Received")
     history_df = pd.read_excel(xls, "Invoice_History")
 
-  inv_num = extracted.get("invoice_number", "UNKNOWN")
-  po = extracted.get("po_number")
-  raw_vendor = extracted.get("vendor_name", "").strip()
-  vendor_lower = raw_vendor.lower()
-  billed_amt = extracted.get("total_amount", 0.0)
-
   duplicate_result = find_duplicates(extracted, history_df)
   if duplicate_result:
     return duplicate_result
 
-  matched_po = (
-      pos_df[pos_df["PO_Number"] == po]
-      if po and po != "None"
-      else pd.DataFrame()
-  )
-  if matched_po.empty and vendor_lower:
-    matched_po = pos_df[
-        pos_df["Vendor"].str.strip().str.lower() == vendor_lower
-    ]
+  raw_vendor = (extracted.get("vendor_name") or "").strip()
+  vendor_lower = raw_vendor.lower()
+  billed_total = extracted.get("total_amount") or 0.0
+  notes = []
 
-  if matched_po.empty:
+  # ---- 1. Find the purchase order ----------------------------------------
+  po = str(extracted.get("po_number") or "").strip().upper()
+  if po in ("", "NONE", "N/A", "UNKNOWN"):
+    vendor_pos = pos_df[pos_df["Vendor"].astype(str).str.strip().str.lower() == vendor_lower]
+    open_po_numbers = vendor_pos["PO_Number"].unique().tolist()
+    if not open_po_numbers:
+      return {
+          "status": "FLAGGED",
+          "verdict": "UNAPPROVED_PO",
+          "details": f"Vendor '{raw_vendor}' has no authorized PO in the system. No PO, no pay.",
+          "linked_po": "None",
+          "authorized_amount": 0.0,
+      }
+    if len(open_po_numbers) > 1:
+      return {
+          "status": "NEEDS_REVIEW",
+          "verdict": "PO_REFERENCE_MISSING",
+          "details": f"Invoice has no PO number and '{raw_vendor}' has several POs ({', '.join(open_po_numbers)}). A person must pick the right one.",
+          "linked_po": "None",
+          "authorized_amount": 0.0,
+      }
+    po = open_po_numbers[0]
+    notes.append(f"Invoice shows no PO number; matched to {po}, the vendor's only PO.")
+
+  po_lines = pos_df[pos_df["PO_Number"].astype(str).str.upper() == po]
+  if po_lines.empty:
     return {
         "status": "FLAGGED",
         "verdict": "UNAPPROVED_PO",
-        "details": f"Vendor '{raw_vendor}' has no authorized PO in the system.",
+        "details": f"Invoice references {po}, which does not exist in the system.",
         "linked_po": "None",
         "authorized_amount": 0.0,
     }
-
-  po_num = matched_po.iloc[0]["PO_Number"]
-  approved_amt = matched_po["Authorized_Total"].sum()
-  price_diff = billed_amt - approved_amt
-
-  matched_grn = grns_df[grns_df["PO_Number"] == po_num]
-  flags = []
-
-  if abs(price_diff) > variance_tolerance:
-    flags.append(
-        f"Price Variance: Billed ${billed_amt:,.2f} vs PO ${approved_amt:,.2f} (Diff: ${price_diff:+,.2f})"
-    )
-
-  if matched_grn.empty:
-    flags.append(f"Warehouse Receipt Missing: No GRN recorded for {po_num}.")
-  else:
-    total_authorized_qty = matched_po["Authorized_Qty"].sum()
-    total_received_qty = matched_grn["Received_Qty"].sum()
-    if total_received_qty < total_authorized_qty:
-      flags.append(
-          f"Quantity Short-Shipment: Warehouse received {total_received_qty} of {total_authorized_qty} units."
-      )
-
-  if flags:
+  po_vendor = str(po_lines.iloc[0]["Vendor"]).strip()
+  if po_vendor.lower() != vendor_lower:
     return {
         "status": "FLAGGED",
-        "verdict": "3_WAY_DISCREPANCY",
-        "details": " | ".join(flags),
-        "linked_po": po_num,
-        "authorized_amount": approved_amt,
+        "verdict": "VENDOR_MISMATCH",
+        "details": f"{po} was issued to '{po_vendor}', but this invoice is from '{raw_vendor}'.",
+        "linked_po": po,
+        "authorized_amount": 0.0,
+    }
+
+  # ---- 2. Match every invoice line to a PO line and a receipt ------------
+  inv_lines = extracted.get("line_items") or []
+  if not inv_lines:
+    return {
+        "status": "NEEDS_REVIEW",
+        "verdict": "NO_LINE_ITEMS",
+        "details": "No line items were read from the invoice, so quantities and prices cannot be checked.",
+        "linked_po": po,
+        "authorized_amount": 0.0,
+    }
+
+  line_results = []
+  findings = []
+  used = set()
+  payable_subtotal = 0.0
+
+  for inv_line in inv_lines:
+    desc = inv_line.get("description") or "Unnamed item"
+    inv_qty = float(inv_line.get("quantity") or 0)
+    inv_price = float(inv_line.get("unit_price") or 0)
+    inv_amount = float(inv_line.get("total_line_amount") or round(inv_qty * inv_price, 2))
+
+    idx = match_po_line(inv_line, po_lines, used)
+    if idx is None:
+      findings.append(f"'{desc}' (${inv_amount:,.2f}) is not on {po}.")
+      line_results.append({
+          "Item": desc, "Billed Qty": inv_qty, "Received Qty": 0, "Billed Price": inv_price,
+          "PO Price": None, "Billed": inv_amount, "Payable": 0.0, "Held": inv_amount,
+          "Note": "Not on PO",
+      })
+      continue
+    used.add(idx)
+
+    po_row = po_lines.loc[idx]
+    po_qty = float(po_row["Authorized_Qty"])
+    po_price = float(po_row["Authorized_UnitPrice"])
+    received_qty = float(grns_df[
+        (grns_df["PO_Number"].astype(str).str.upper() == po)
+        & (grns_df["Item_SKU"].astype(str) == str(po_row["Item_SKU"]))
+    ]["Received_Qty"].sum())
+
+    pay_qty = min(inv_qty, received_qty, po_qty)
+    pay_price = min(inv_price, po_price)
+    payable = round(pay_qty * pay_price, 2)
+    held = round(inv_amount - payable, 2)
+
+    line_notes = []
+    if inv_price - po_price > 0.005:
+      line_notes.append(f"price ${inv_price:,.2f} vs PO ${po_price:,.2f}")
+    if inv_qty > received_qty:
+      line_notes.append(f"billed {inv_qty:g}, received {received_qty:g}")
+    if inv_qty > po_qty:
+      line_notes.append(f"billed {inv_qty:g}, ordered {po_qty:g}")
+    if line_notes:
+      findings.append(f"'{desc}': " + "; ".join(line_notes) + f" (hold ${held:,.2f}).")
+
+    payable_subtotal += payable
+    line_results.append({
+        "Item": desc, "Billed Qty": inv_qty, "Received Qty": received_qty, "Billed Price": inv_price,
+        "PO Price": po_price, "Billed": inv_amount, "Payable": payable, "Held": held,
+        "Note": "; ".join(line_notes) if line_notes else "OK",
+    })
+
+  # ---- 3. Work out what to pay now and what to hold ----------------------
+  subtotal = extracted.get("subtotal") or 0.0
+  tax = extracted.get("tax_amount") or 0.0
+  tax_rate = (tax / subtotal) if subtotal else 0.0
+  payable_total = round(payable_subtotal * (1 + tax_rate), 2)
+  held_total = round(billed_total - payable_total, 2)
+
+  summary = {
+      "linked_po": po,
+      "authorized_amount": payable_total,
+      "held_amount": max(held_total, 0.0),
+      "line_results": line_results,
+  }
+
+  if held_total <= variance_tolerance and not findings:
+    return {
+        "status": "APPROVED",
+        "verdict": "MATCH_SUCCESSFUL",
+        "details": " ".join(notes + [f"All {len(inv_lines)} lines match {po} and the receipts. Pay ${payable_total:,.2f}."]),
+        **summary,
+    }
+
+  if payable_total > 0:
+    return {
+        "status": "FLAGGED",
+        "verdict": "PARTIAL_MATCH",
+        "details": " ".join(notes + [f"Pay ${payable_total:,.2f} now, hold ${held_total:,.2f}."] + findings),
+        **summary,
     }
 
   return {
-      "status": "APPROVED",
-      "verdict": "MATCH_SUCCESSFUL",
-      "details": "Invoice, PO, and GRN all reconciled successfully.",
-      "linked_po": po_num,
-      "authorized_amount": approved_amt,
+      "status": "FLAGGED",
+      "verdict": "3_WAY_DISCREPANCY",
+      "details": " ".join(notes + ["Nothing on this invoice can be paid yet."] + findings),
+      **summary,
   }
 
 

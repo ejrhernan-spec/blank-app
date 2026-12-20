@@ -101,7 +101,13 @@ with col2:
         m2.metric("Invoice #", extracted.get("invoice_number", "N/A"))
         m3.metric("Billed Total", f"${(extracted.get('total_amount') or 0.0):,.2f}")
 
-        if extracted.get("line_items"):
+        if audit.get("line_results"):
+          st.markdown("**Line-by-line match** (invoice vs. PO vs. receipt)")
+          st.dataframe(pd.DataFrame(audit["line_results"]), hide_index=True)
+          p1, p2 = st.columns(2)
+          p1.metric("Approved to pay", f"${(audit.get('authorized_amount') or 0.0):,.2f}")
+          p2.metric("On hold", f"${(audit.get('held_amount') or 0.0):,.2f}")
+        elif extracted.get("line_items"):
           st.dataframe(pd.DataFrame(extracted["line_items"]), hide_index=True)
 
         if audit.get("status") == "APPROVED":
